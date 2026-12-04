@@ -17,6 +17,8 @@ final class HAProxySync
     private const DYNAMIC_SNI_DISPATCH = 'use_backend nc-sni-%[ssl_fc_sni,lower]';
     private const DYNAMIC_HOST_DERIVED_DISPATCH = 'use_backend nc-sni-%[req.hdr(host),lower,field(1,:)]';
     private const DYNAMIC_HOST_DISPATCH = '/^use_backend ([0-9A-Za-z._-]{1,255}) if \\{ hdr\\(host\\),lower,field\\(1,:\\) -m str ([a-z0-9.-]{1,253}) \\}$/D';
+    private const FRONTEND_CLIENT_TIMEOUT = '/^timeout client (0|[1-9][0-9]*(?:us|ms|s|m|h|d))$/D';
+    private const FRONTEND_CLIENT_KEEPALIVE = 'option clitcpka';
     private const SERVER_UNSUPPORTED_REFERENCES = [
         'linkedResolver',
         'sslCA',
@@ -417,17 +419,47 @@ final class HAProxySync
     private static function dynamicFrontendBackendNames(array $data): ?array
     {
         $customOptions = trim((string)($data['customOptions'] ?? ''));
-        if ($customOptions === self::DYNAMIC_SNI_DISPATCH ||
-            $customOptions === self::DYNAMIC_HOST_DERIVED_DISPATCH) {
+        if ($customOptions === '') {
+            return null;
+        }
+
+        // Frontend transport controls are generated from typed Router fields,
+        // but OPNsense persists them in the same customOptions text as dynamic
+        // dispatch. Accept only the exact fail-closed subset required for
+        // synchronized frontends and continue to reject arbitrary directives.
+        $dispatchLines = [];
+        $seenClientTimeout = false;
+        $seenClientKeepalive = false;
+        foreach (preg_split('/\\R/', $customOptions) ?: [] as $line) {
+            if (preg_match(self::FRONTEND_CLIENT_TIMEOUT, $line)) {
+                if ($seenClientTimeout) {
+                    return null;
+                }
+                $seenClientTimeout = true;
+                continue;
+            }
+            if ($line === self::FRONTEND_CLIENT_KEEPALIVE) {
+                if ($seenClientKeepalive) {
+                    return null;
+                }
+                $seenClientKeepalive = true;
+                continue;
+            }
+            $dispatchLines[] = $line;
+        }
+
+        $dispatchOptions = implode("\n", $dispatchLines);
+        if ($dispatchOptions === self::DYNAMIC_SNI_DISPATCH ||
+            $dispatchOptions === self::DYNAMIC_HOST_DERIVED_DISPATCH) {
             return [];
         }
-        if ($customOptions === '') {
+        if ($dispatchLines === []) {
             return null;
         }
 
         $backends = [];
         $hosts = [];
-        foreach (preg_split('/\\R/', $customOptions) ?: [] as $line) {
+        foreach ($dispatchLines as $line) {
             if ($line === '' || !preg_match(self::DYNAMIC_HOST_DISPATCH, $line, $matches)) {
                 return null;
             }

@@ -765,6 +765,81 @@ eq(true, is_array($genericHostManagedFrontend), 'generic Host synchronized front
 eq('', $genericHostManagedFrontend['defaultBackend'], 'generic Host frontend remains fail-closed without default backend');
 eq($genericHostDispatch, $genericHostManagedFrontend['customOptions'], 'generic Host dispatch survives receiver reconciliation verbatim');
 
+// Core may add typed frontend inactivity/keepalive controls before the same
+// fail-closed dynamic Host dispatch. These exact transport directives must
+// synchronize without turning customOptions into an arbitrary directive
+// channel.
+$genericHostTransportSource = $genericHostFrontendSource;
+$genericHostTransportOptions = implode("\n", [
+    'timeout client 0',
+    'option clitcpka',
+    $genericHostDispatch,
+]);
+foreach ($genericHostTransportSource['OPNsense']['HAProxy']['frontends']['frontend'] as &$frontendRow) {
+    if (($frontendRow['name'] ?? '') === 'oidc-ingress') {
+        $frontendRow['customOptions'] = $genericHostTransportOptions;
+    }
+}
+unset($frontendRow);
+$genericHostTransportPayload = HAProxySync::buildPayload($genericHostTransportSource);
+eq(
+    $genericHostTransportOptions,
+    $genericHostTransportPayload['objects'][0]['data']['customOptions'],
+    'typed frontend transport controls are preserved with generic Host dispatch'
+);
+$genericHostTransportReceiver = receiverBase();
+$genericHostTransportReceiver['cert'] = [[
+    'refid' => 'receiver-oidc-cert-ref',
+    'descr' => 'oidc-ingress',
+]];
+$genericHostTransportCreated = HAProxySync::reconcile(
+    $genericHostTransportReceiver,
+    $genericHostTransportPayload,
+    nextFactory('generic-host-transport-receiver-uuid-'),
+    nextFactory('generic-host-transport-receiver-id-')
+);
+$genericHostTransportRows = rows(
+    $genericHostTransportCreated['config']['OPNsense']['HAProxy']['frontends'],
+    'frontend'
+);
+$genericHostTransportManaged = null;
+foreach ($genericHostTransportRows as $frontendRow) {
+    if (($frontendRow['name'] ?? '') === 'oidc-ingress') {
+        $genericHostTransportManaged = $frontendRow;
+        break;
+    }
+}
+eq(true, is_array($genericHostTransportManaged), 'transport-aware generic Host frontend is synchronized');
+eq(
+    $genericHostTransportOptions,
+    $genericHostTransportManaged['customOptions'],
+    'transport-aware generic Host frontend survives receiver reconciliation verbatim'
+);
+
+$invalidGenericHostTransport = $genericHostFrontendSource;
+foreach ($invalidGenericHostTransport['OPNsense']['HAProxy']['frontends']['frontend'] as &$frontendRow) {
+    if (($frontendRow['name'] ?? '') === 'oidc-ingress') {
+        $frontendRow['customOptions'] = "timeout client forever\n" . $genericHostDispatch;
+    }
+}
+unset($frontendRow);
+bad(
+    fn() => HAProxySync::buildPayload($invalidGenericHostTransport),
+    'generic Host frontend rejects invalid client timeout transport directive'
+);
+
+$duplicateGenericHostTransport = $genericHostFrontendSource;
+foreach ($duplicateGenericHostTransport['OPNsense']['HAProxy']['frontends']['frontend'] as &$frontendRow) {
+    if (($frontendRow['name'] ?? '') === 'oidc-ingress') {
+        $frontendRow['customOptions'] = "option clitcpka\noption clitcpka\n" . $genericHostDispatch;
+    }
+}
+unset($frontendRow);
+bad(
+    fn() => HAProxySync::buildPayload($duplicateGenericHostTransport),
+    'generic Host frontend rejects duplicate client keepalive transport directive'
+);
+
 $unsafeGenericHostDispatch = $genericHostFrontendSource;
 foreach ($unsafeGenericHostDispatch['OPNsense']['HAProxy']['frontends']['frontend'] as &$frontendRow) {
     if (($frontendRow['name'] ?? '') === 'oidc-ingress') {
