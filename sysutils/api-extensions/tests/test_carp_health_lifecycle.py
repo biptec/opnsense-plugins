@@ -14,6 +14,7 @@ class CarpHealthLifecycleTests(unittest.TestCase):
         control = (ROOT / "src/opnsense/scripts/OPNsense/ApiExtensions/carp_health_control.sh").read_text()
         self.assertIn("DAEMON=${CARP_HEALTH_DAEMON:-/usr/local/sbin/carp-healthd}", control)
         self.assertIn('"${DAEMON}" -config "${CONFIG}" -state "${STATE}" -socket "${SOCKET}" run', control)
+        self.assertIn('</dev/null >/dev/null 2>&1', control)
         self.assertIn('"${DAEMON}" -state "${STATE}" reset-actions', control)
         self.assertNotIn("/usr/local/bin/python3", control)
         self.assertIn("carp_health_monitor.py", control)

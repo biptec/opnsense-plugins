@@ -48,7 +48,8 @@ start_monitor()
 
     "${DAEMON_CTL}" -c -r -P "${SUPERVISOR_PID}" -p "${CHILD_PID}" \
         -T api_extensions_carp_health -S \
-        "${DAEMON}" -config "${CONFIG}" -state "${STATE}" -socket "${SOCKET}" run
+        "${DAEMON}" -config "${CONFIG}" -state "${STATE}" -socket "${SOCKET}" run \
+        </dev/null >/dev/null 2>&1
 
     count=0
     while ! is_running && [ ${count} -lt 50 ]; do
