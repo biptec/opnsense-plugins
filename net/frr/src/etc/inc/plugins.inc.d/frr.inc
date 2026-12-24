@@ -97,6 +97,33 @@ function frr_carp_route_barrier($address, $family, $endpoint_interface, $type)
     ];
 }
 
+// A failover can enqueue dozens of serial syshooks. Inspect each routed
+// endpoint's own kernel state instead of applying the triggering VHID's role
+// to the whole router. Mixed, missing and INIT groups are not actionable.
+function frr_carp_endpoint_state($groups)
+{
+    $state = null;
+    foreach ($groups as $group) {
+        $current = $group['status'] ?? '';
+        if (!in_array($current, ['MASTER', 'BACKUP'], true) || ($state !== null && $state !== $current)) {
+            return null;
+        }
+        $state = $current;
+    }
+    return $state;
+}
+
+function frr_carp_route_snapshot($family, $address)
+{
+    $output = shell_safe('/sbin/route -n get -%s %s 2>/dev/null', [$family, $address]);
+    if (!preg_match('/^\s*interface:\s+(\S+)/m', (string)$output, $device) ||
+        preg_match('/^\s*destination:\s+default\s*$/m', $output)) {
+        return null;
+    }
+    preg_match('/^\s*gateway:\s+(\S+)/m', $output, $hop);
+    return ['interface' => $device[1], 'gateway' => $hop[1] ?? ''];
+}
+
 function frr_carp_staticroutes_reconcile($subsystem, $type)
 {
     global $config;
@@ -130,23 +157,23 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
         return;
     }
 
-    $assignment = $assignments[$interface] ?? null;
-    $policy = is_array($assignment) ? ($policies[$assignment['policy_id']] ?? null) : null;
-    if (!is_array($policy) || empty($policy['synchronize'])) {
-        return;
-    }
-
-    log_msg(sprintf(
-        'FRR CARP %s on synchronized interface %s; reconciling owned static routes',
-        $type,
-        $interface
-    ), LOG_NOTICE);
-
+    require_once('interfaces.lib.inc');
+    $devices = legacy_interfaces_details();
     $gateways = (new \OPNsense\Routing\Gateways())->gatewaysIndexedByName(false, true);
     $route_barriers = [];
+    $pending = [];
     foreach (get_staticroutes(false) as $route) {
         $gateway = $gateways[$route['gateway']] ?? null;
-        if (!is_array($gateway) || ($gateway['interface'] ?? '') !== $interface) {
+        $owner = $gateway['interface'] ?? '';
+        $assignment = $assignments[$owner] ?? null;
+        $policy = is_array($assignment) ? ($policies[$assignment['policy_id']] ?? null) : null;
+        if (empty($policy['synchronize'])) {
+            continue;
+        }
+
+        $gateway_interface = $gateway['if'] ?? '';
+        $state = frr_carp_endpoint_state($devices[$gateway_interface]['carp'] ?? []);
+        if ($state === null || ($owner === $interface && $state !== $type)) {
             continue;
         }
 
@@ -160,7 +187,9 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
         }
 
         if (!empty($route['disabled'])) {
-            mwexecfm('/sbin/route delete -%s %s', [$family, $network]);
+            if ($owner === $interface) {
+                mwexecfm('/sbin/route delete -%s %s', [$family, $network]);
+            }
             continue;
         }
 
@@ -169,7 +198,26 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
             continue;
         }
 
-        $gateway_interface = $gateway['if'] ?? '';
+        // Do ready work before waiting on any one endpoint. An unrelated
+        // notification must never wait for, or withdraw, another route.
+        if ($owner !== $interface) {
+            $lookup = frr_carp_route_snapshot($family, $gatewayip);
+            if ($lookup === null ||
+                ($state === 'MASTER' && $lookup['interface'] !== $gateway_interface) ||
+                ($state === 'BACKUP' && ($lookup['interface'] === $gateway_interface || empty($lookup['gateway'])))) {
+                continue;
+            }
+            $current = frr_carp_route_snapshot($family, explode('/', $network)[0]);
+            $next_hop = $state === 'MASTER' ? $gatewayip : $lookup['gateway'];
+            if (($current['gateway'] ?? '') !== $next_hop || $current['interface'] !== $lookup['interface']) {
+                frr_carp_route_bind($family, $network, $next_hop, $lookup['interface']);
+            }
+            continue;
+        }
+        $pending[] = [$family, $network, $gatewayip, $gateway_interface];
+    }
+
+    foreach ($pending as [$family, $network, $gatewayip, $gateway_interface]) {
         $barrier_key = implode('|', [$family, $gatewayip, $gateway_interface, $type]);
         if (!array_key_exists($barrier_key, $route_barriers)) {
             $route_barriers[$barrier_key] = frr_carp_route_barrier(
@@ -180,6 +228,9 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
             );
         }
         $lookup = $route_barriers[$barrier_key];
+        if (frr_carp_endpoint_state(legacy_interfaces_details($gateway_interface)[$gateway_interface]['carp'] ?? []) !== $type) {
+            continue;
+        }
         if (!is_array($lookup)) {
             // Never export a routed destination through an ownership path that
             // failed to converge.  A later CARP/configuration event can restore
@@ -208,27 +259,32 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
             continue;
         }
 
-        if (is_linklocal(strtok($gatewayip, '%')) && strpos($gatewayip, '%') === false && $gateway_interface !== '') {
-            $gatewayip .= '%' . $gateway_interface;
-        }
+        frr_carp_route_bind($family, $network, $gatewayip, $gateway_interface);
+    }
+}
 
-        // RTM_CHANGE is atomic and avoids a delete/add race with an existing
-        // dynamic route.  Pass route operands as arguments instead of embedding
-        // them in a printf-style format string; scoped IPv6 gateways contain
-        // a literal '%' (for example %vlan3803).
-        if ($family === 'inet' && is_ipaddrv6(strtok($gatewayip, '%'))) {
-            $result = mwexecfm(
-                '/sbin/route change -%s %s -inet6 %s',
-                [$family, $network, $gatewayip]
-            );
-            if ($result !== 0) {
-                mwexecfm('/sbin/route add -%s %s -inet6 %s', [$family, $network, $gatewayip]);
-            }
-        } else {
-            $result = mwexecfm('/sbin/route change -%s %s %s', [$family, $network, $gatewayip]);
-            if ($result !== 0) {
-                mwexecfm('/sbin/route add -%s %s %s', [$family, $network, $gatewayip]);
-            }
+function frr_carp_route_bind($family, $network, $gatewayip, $gateway_interface)
+{
+    if (is_linklocal(strtok($gatewayip, '%')) && strpos($gatewayip, '%') === false && $gateway_interface !== '') {
+        $gatewayip .= '%' . $gateway_interface;
+    }
+
+    // RTM_CHANGE is atomic and avoids a delete/add race with an existing
+    // dynamic route.  Pass route operands as arguments instead of embedding
+    // them in a printf-style format string; scoped IPv6 gateways contain
+    // a literal '%' (for example %vlan3803).
+    if ($family === 'inet' && is_ipaddrv6(strtok($gatewayip, '%'))) {
+        $result = mwexecfm(
+            '/sbin/route change -%s %s -inet6 %s',
+            [$family, $network, $gatewayip]
+        );
+        if ($result !== 0) {
+            mwexecfm('/sbin/route add -%s %s -inet6 %s', [$family, $network, $gatewayip]);
+        }
+    } else {
+        $result = mwexecfm('/sbin/route change -%s %s %s', [$family, $network, $gatewayip]);
+        if ($result !== 0) {
+            mwexecfm('/sbin/route add -%s %s %s', [$family, $network, $gatewayip]);
         }
     }
 }
