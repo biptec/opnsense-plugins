@@ -117,11 +117,31 @@ function frr_carp_route_snapshot($family, $address)
 {
     $output = shell_safe('/sbin/route -n get -%s %s 2>/dev/null', [$family, $address]);
     if (!preg_match('/^\s*interface:\s+(\S+)/m', (string)$output, $device) ||
-        preg_match('/^\s*destination:\s+default\s*$/m', $output)) {
+        preg_match('/^\h*(?:destination:\h+default|mask:\h+(?:::|0\.0\.0\.0))\h*$/m', $output)) {
         return null;
     }
     preg_match('/^\s*gateway:\s+(\S+)/m', $output, $hop);
     return ['interface' => $device[1], 'gateway' => $hop[1] ?? ''];
+}
+
+function frr_carp_scoped_gateway($gateway, $device)
+{
+    if ($device !== '' && !str_contains($gateway, '%') && is_linklocal($gateway)) {
+        return $gateway . '%' . $device;
+    }
+    return $gateway;
+}
+
+function frr_carp_withdraw_linklocal($network, $device)
+{
+    // A link-local next hop cannot migrate onto the transit interface.
+    // Withdraw only the exact managed static prefix. OSPFv3 learns the
+    // destination itself from the owner, never the owner's link-local subnet.
+    $output = shell_safe('/sbin/route -n get -inet6 -net %s 2>/dev/null', [$network]);
+    if (preg_match('/^\h*flags:\h+<[^>]*\bSTATIC\b/m', (string)$output) &&
+        frr_carp_endpoint_state(legacy_interfaces_details($device)[$device]['carp'] ?? []) === 'BACKUP') {
+        mwexecfm('/sbin/route delete -inet6 %s', [$network]);
+    }
 }
 
 function frr_carp_staticroutes_reconcile($subsystem, $type)
@@ -198,6 +218,17 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
             continue;
         }
 
+        if ($family === 'inet6' && is_linklocal($gatewayip)) {
+            if ($state === 'BACKUP') {
+                if ($owner === $interface) {
+                    frr_carp_withdraw_linklocal($network, $gateway_interface);
+                }
+                continue;
+            }
+            // Scope before both the immediate snapshot and the PF_ROUTE wait.
+            $gatewayip = frr_carp_scoped_gateway($gatewayip, $gateway_interface);
+        }
+
         // Do ready work before waiting on any one endpoint. An unrelated
         // notification must never wait for, or withdraw, another route.
         if ($owner !== $interface) {
@@ -265,9 +296,7 @@ function frr_carp_staticroutes_reconcile($subsystem, $type)
 
 function frr_carp_route_bind($family, $network, $gatewayip, $gateway_interface)
 {
-    if (is_linklocal(strtok($gatewayip, '%')) && strpos($gatewayip, '%') === false && $gateway_interface !== '') {
-        $gatewayip .= '%' . $gateway_interface;
-    }
+    $gatewayip = frr_carp_scoped_gateway($gatewayip, $gateway_interface);
 
     // RTM_CHANGE is atomic and avoids a delete/add race with an existing
     // dynamic route.  Pass route operands as arguments instead of embedding

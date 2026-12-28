@@ -15,6 +15,12 @@ function shell_safe($format, $args)
     return $snapshot;
 }
 
+function legacy_interfaces_details($device)
+{
+    global $role;
+    return [$device => ['carp' => [['status' => $role]]]];
+}
+
 function is_linklocal($address)
 {
     return str_starts_with($address, 'fe80:');
@@ -46,6 +52,26 @@ $snapshot = "destination: 192.0.2.0\n  interface: vlan17\n";
 check(['interface' => 'vlan17', 'gateway' => ''], frr_carp_route_snapshot('inet', '192.0.2.2'));
 $snapshot = "    gateway: fe80::1%vlan13\n  interface: vlan13\n";
 check(['interface' => 'vlan13', 'gateway' => 'fe80::1%vlan13'], frr_carp_route_snapshot('inet6', '2001:db8::1'));
+
+$snapshot = "destination: ::\n       mask: ::\n    gateway: fe80::1%wan0\n  interface: wan0\n";
+check(null, frr_carp_route_snapshot('inet6', 'fe80::2%vlan17'));
+check('fe80::2%vlan17', frr_carp_scoped_gateway('fe80::2', 'vlan17'));
+check('fe80::2%vlan18', frr_carp_scoped_gateway('fe80::2%vlan18', 'vlan17'));
+check('2001:db8::2', frr_carp_scoped_gateway('2001:db8::2', 'vlan17'));
+check('192.0.2.2', frr_carp_scoped_gateway('192.0.2.2', 'vlan17'));
+
+$commands = [];
+$role = 'BACKUP';
+$snapshot = "    gateway: fe80::1%vlan13\n  interface: vlan13\n      flags: <UP,GATEWAY,DONE,PROTO1>\n";
+frr_carp_withdraw_linklocal('2001:db8::/48', 'vlan17');
+check([], $commands);
+$snapshot = "    gateway: fe80::2%vlan17\n  interface: vlan17\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
+$role = 'MASTER';
+frr_carp_withdraw_linklocal('2001:db8::/48', 'vlan17');
+check([], $commands);
+$role = 'BACKUP';
+frr_carp_withdraw_linklocal('2001:db8::/48', 'vlan17');
+check([['/sbin/route delete -inet6 %s', ['2001:db8::/48']]], $commands);
 
 $commands = [];
 frr_carp_route_bind('inet', '192.0.2.9/32', 'fe80::1', 'vlan13');
