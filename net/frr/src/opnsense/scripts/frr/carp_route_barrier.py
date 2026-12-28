@@ -26,6 +26,9 @@ def _run(args):
 def parse_route_get(output):
     result = {"gateway": "", "interface": ""}
     for line in output.splitlines():
+        # A default route is neither a connected endpoint nor a peer route.
+        if re.fullmatch(r"\s*(?:destination:\s*default|mask:\s*(?:::|0\.0\.0\.0))\s*", line):
+            return None
         match = re.match(r"\s*(gateway|interface):\s*(\S+)", line)
         if match:
             result[match.group(1)] = match.group(2)

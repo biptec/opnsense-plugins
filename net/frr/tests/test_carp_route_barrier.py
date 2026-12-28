@@ -38,6 +38,21 @@ class RouteBarrierTest(unittest.TestCase):
             {"gateway": "10.0.0.2", "interface": "vlan3803"},
         )
 
+    def test_default_is_not_a_peer_path(self):
+        for header in ("destination: default", "destination: ::\n mask: ::", "mask: 0.0.0.0"):
+            with self.subTest(header=header):
+                self.assertIsNone(BARRIER.parse_route_get(
+                    header + "\n gateway: fe80::1%wan0\n interface: wan0\n"
+                ))
+
+    def test_scoped_gateway_survives_route_lookup(self):
+        def command(args):
+            self.assertEqual(args, ["/sbin/route", "-n", "get", "-inet6", "fe80::2%vlan17"])
+            return subprocess.CompletedProcess(args, 0, "interface: vlan17\n", "")
+
+        route = BARRIER.route_lookup("inet6", "fe80::2%vlan17", command)
+        self.assertTrue(BARRIER.route_matches(route, "MASTER", "vlan17"))
+
     def test_master_requires_endpoint_interface(self):
         self.assertTrue(
             BARRIER.route_matches(
